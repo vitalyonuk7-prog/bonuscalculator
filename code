@@ -1,0 +1,519 @@
+/** Bonus Calculator - Optimized **/
+const KB = {
+  RTP_SHEET: 'RTP GAMES',
+  HEADER_ROW: 1,
+  DATA_ROW: 2,
+  CASINO_PREFIX: '[C]',
+  SPORT_PREFIX: '[S]'
+};
+
+// ✅ Меню в Google Sheets
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('💎 Bonus Calculator')
+    .addItem('Open Calculator', 'openCalculator')
+    .addToUi();
+}
+
+function openCalculator() {
+  const html = HtmlService.createHtmlOutputFromFile('index')
+    .setTitle('Bonus Calculator')
+    .setWidth(1400)
+    .setHeight(800);
+  SpreadsheetApp.getUi().showModalDialog(html, '💎 Bonus Calculator');
+}
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('index')
+    .setTitle('Bonus Calculator')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+// ✅ Очищення кешу
+function clearCache() {
+  try {
+    CacheService.getUserCache().removeAll([]);
+    return { success: true, message: 'Cache cleared successfully' };
+  } catch (e) {
+    Logger.log('Clear cache error: ' + e.message);
+    return { success: false, message: e.message };
+  }
+}
+
+function parseRTP(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const str = String(val).replace(/[^\d\.]/g, '');
+  const num = parseFloat(str);
+  return !isNaN(num) ? num : null;
+}
+
+function colToA1(col) {
+  let s = '';
+  for (let c = col; c > 0;) {
+    const m = (c - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    c = Math.floor((c - 1) / 26);
+  }
+  return s;
+}
+
+function parseSheetInfo(sheetName) {
+  let category = null;
+  let cleanName = sheetName;
+  let fbGroup = null;
+  let fbVariant = null;
+  
+  if (sheetName.startsWith(KB.CASINO_PREFIX)) {
+    category = 'casino';
+    cleanName = sheetName.substring(KB.CASINO_PREFIX.length).trim();
+  } else if (sheetName.startsWith(KB.SPORT_PREFIX)) {
+    category = 'sport';
+    cleanName = sheetName.substring(KB.SPORT_PREFIX.length).trim();
+  }
+  
+  const fbMatch = cleanName.match(/^(.+?)\s*\*(.+)$/);
+  if (fbMatch) {
+    fbVariant = fbMatch[1].trim();
+    fbGroup = fbMatch[2].trim();
+  }
+  
+  return { category, cleanName, originalName: sheetName, fbGroup, fbVariant };
+}
+
+function getConfig() {
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const all = ss.getSheets();
+    
+    const casino = [];
+    const sport = [];
+    const fbGroups = {};
+    const sheetsToLoad = [];
+    
+    for (const sh of all) {
+      const name = sh.getName();
+      if (name === KB.RTP_SHEET) continue;
+      
+      const info = parseSheetInfo(name);
+      if (!info.category) continue;
+      
+      const calc = {
+        sheet: info.originalName,
+        displayName: info.cleanName,
+        category: info.category,
+        isFS: /FS/i.test(info.cleanName),
+        isLootbox: /lootbox/i.test(info.cleanName),
+        fbGroup: info.fbGroup,
+        fbVariant: info.fbVariant
+      };
+      
+      sheetsToLoad.push(info.originalName);
+      
+      if (info.fbGroup && info.fbVariant) {
+        const key = info.category + '_' + info.fbGroup;
+        if (!fbGroups[key]) {
+          fbGroups[key] = {
+            displayName: info.fbGroup,
+            category: info.category,
+            isFB: true,
+            isLootbox: /lootbox/i.test(info.fbGroup),
+            variants: []
+          };
+        }
+        fbGroups[key].variants.push(calc);
+      } else {
+        if (info.category === 'casino') {
+          casino.push(calc);
+        } else {
+          sport.push(calc);
+        }
+      }
+    }
+    
+    Object.values(fbGroups).forEach(g => {
+      if (g.category === 'casino') {
+        casino.push(g);
+      } else {
+        sport.push(g);
+      }
+    });
+    
+    // ✅ Паралельне завантаження fields
+    const allFields = getAllFields(sheetsToLoad);
+    
+    [...casino, ...sport].forEach(calc => {
+      if (calc.isFB) {
+        calc.variants.forEach(v => {
+          v.fields = allFields[v.sheet] || [];
+        });
+      } else {
+        calc.fields = allFields[calc.sheet] || [];
+      }
+    });
+    
+    const rtpGames = getRTPGames();
+    
+    return { casino, sport, rtpGames };
+  } catch (e) {
+    Logger.log('Config error: ' + e.message);
+    return { casino: [], sport: [], rtpGames: [] };
+  }
+}
+
+function getAllFields(sheetNames) {
+  const results = {};
+  sheetNames.forEach(name => {
+    results[name] = getFields(name);
+  });
+  return results;
+}
+
+// ✅ ВИПРАВЛЕНО: використовуємо USER cache замість глобальної змінної
+function getFields(sheetName) {
+  const userCache = CacheService.getUserCache();
+  const cacheKey = 'fields_' + sheetName;
+  
+  // Перевірка кешу
+  const cached = userCache.get(cacheKey);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (e) {
+      Logger.log('Cache parse error: ' + e.message);
+    }
+  }
+  
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const sh = ss.getSheetByName(sheetName);
+    if (!sh) return [];
+    
+    const isLootbox = /lootbox/i.test(sheetName);
+    
+    if (isLootbox) {
+      const lastRow = Math.min(sh.getLastRow(), 50);
+      const dataRange = sh.getRange(1, 1, lastRow, 11);
+      const values = dataRange.getValues();
+      const backgrounds = dataRange.getBackgrounds();
+      const fontWeights = dataRange.getFontWeights();
+      const formulas = dataRange.getFormulas();
+      
+      const fields = [];
+      for (let i = 0; i < values.length; i++) {
+        const lbl = String(values[i][0] || '').trim();
+        if (!lbl) continue;
+        
+        const bgColor = backgrounds[i][0];
+        const rowNum = i + 1;
+        const hasFormula = !!(formulas[i][1] && formulas[i][1].length > 0);
+        
+        fields.push({
+          label: lbl,
+          a1: 'A' + rowNum,
+          row: rowNum,
+          col: 1,
+          hasFormula: hasFormula,
+          color: bgColor && bgColor !== '#ffffff' ? bgColor : null,
+          bold: fontWeights[i][0] === 'bold'
+        });
+      }
+      
+      // Зберегти в USER cache (60 секунд щоб швидше оновлювати при змінах)
+      try {
+        userCache.put(cacheKey, JSON.stringify(fields), 60);
+      } catch (e) {}
+      
+      return fields;
+    }
+    
+    const lastCol = sh.getLastColumn();
+    if (lastCol === 0) return [];
+    
+    const maxRows = Math.min(3, sh.getMaxRows());
+    const dataRange = sh.getRange(1, 1, maxRows, lastCol);
+    const values = dataRange.getValues();
+    const backgrounds = dataRange.getBackgrounds();
+    const fontWeights = dataRange.getFontWeights();
+    const formulas = dataRange.getFormulas();
+    
+    // ✅ КРИТИЧНО: Зчитуємо notes (примітки) для рядка 1 (headers)
+    const headerNotes = sh.getRange(1, 1, 1, lastCol).getNotes()[0];
+    
+    const labels = values[0];
+    const dataValues = values[1] || [];
+    const thresholds = values[2] || [];
+    const bgColors = backgrounds[0]; // Header backgrounds
+    const rowBgColors = backgrounds[1] || []; // ✅ Row 2 backgrounds для підсвітки
+    const fWeights = fontWeights[0];
+    const forms = formulas[1] || [];
+    
+    const fields = [];
+    for (let i = 0; i < labels.length; i++) {
+      const lbl = String(labels[i] || '').trim();
+      if (!lbl) continue;
+      
+      const bgColor = bgColors[i];
+      
+      fields.push({
+        label: lbl,
+        a1: colToA1(i + 1) + '2',
+        col: i + 1,
+        hasFormula: !!(forms[i] && forms[i].length),
+        value: dataValues[i],
+        threshold: thresholds[i] !== undefined && thresholds[i] !== '' ? Number(thresholds[i]) : null,
+        color: bgColor && bgColor !== '#ffffff' ? bgColor : null,
+        bold: fWeights[i] === 'bold',
+        note: headerNotes[i] || '', // ✅ Примітка з header (рядок 1)
+        cellBgColor: rowBgColors[i] && rowBgColors[i] !== '#ffffff' ? rowBgColors[i] : null // ✅ Background color комірки
+      });
+    }
+    
+    // Зберегти в USER cache (60 секунд щоб швидше оновлювати при змінах)
+    try {
+      userCache.put(cacheKey, JSON.stringify(fields), 60);
+    } catch (e) {}
+    
+    return fields;
+  } catch (e) {
+    Logger.log('getFields error: ' + e.message);
+    return [];
+  }
+}
+
+function getPlayerPreferences(email) {
+  try {
+    Logger.log('getPlayerPreferences called with email: ' + email);
+    
+    const ss = SpreadsheetApp.getActive();
+    const prefSheet = ss.getSheetByName('preferences');
+    if (!prefSheet) {
+      Logger.log('preferences sheet not found');
+      return null;
+    }
+    
+    const data = prefSheet.getDataRange().getValues();
+    Logger.log('preferences sheet has ' + data.length + ' rows');
+    
+    if (data.length <= 1) {
+      Logger.log('preferences sheet is empty');
+      return null;
+    }
+    
+    const headers = data[0].map(h => String(h).toUpperCase().trim());
+    Logger.log('Headers: ' + headers.join(', '));
+    
+    const emailIdx = headers.indexOf('EMAIL');
+    const gamesIdx = headers.indexOf('GAMES');
+    
+    Logger.log('Email column index: ' + emailIdx);
+    Logger.log('Games column index: ' + gamesIdx);
+    
+    if (emailIdx === -1 || gamesIdx === -1) {
+      Logger.log('Email or Games column not found');
+      return null;
+    }
+    
+    const emailLower = String(email).toLowerCase().trim();
+    Logger.log('Searching for: ' + emailLower);
+    
+    for (let i = 1; i < data.length; i++) {
+      const rowEmail = String(data[i][emailIdx] || '').toLowerCase().trim();
+      Logger.log('Row ' + i + ' email: ' + rowEmail);
+      
+      if (rowEmail === emailLower) {
+        const games = String(data[i][gamesIdx] || '').trim();
+        Logger.log('Found match! Games: ' + games);
+        return {
+          email: data[i][emailIdx],
+          games: games
+        };
+      }
+    }
+    
+    Logger.log('No match found');
+    return null;
+  } catch (e) {
+    Logger.log('Error loading player preferences: ' + e.message);
+    return null;
+  }
+}
+
+// ✅ Функція для очищення кешу користувача
+function clearUserCache() {
+  try {
+    const userCache = CacheService.getUserCache();
+    // Видаляємо всі кеші користувача
+    userCache.removeAll([]);
+    Logger.log('User cache cleared');
+    return { success: true };
+  } catch (e) {
+    Logger.log('Error clearing cache: ' + e.message);
+    return { success: false, error: e.message };
+  }
+}
+
+// ✅ КРИТИЧНО: Ставимо нулі в ВСІ input поля при очищенні
+function setZerosInSheet(sheetName, allInputFields) {
+  try {
+    Logger.log('setZerosInSheet called for: ' + sheetName);
+    Logger.log('allInputFields: ' + JSON.stringify(allInputFields));
+    
+    const ss = SpreadsheetApp.getActive();
+    const sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      Logger.log('Sheet not found: ' + sheetName);
+      return { success: false, error: 'Sheet not found' };
+    }
+    
+    if (!allInputFields || allInputFields.length === 0) {
+      Logger.log('No input fields provided');
+      return { success: false, error: 'No input fields' };
+    }
+    
+    // Ставимо 0 в усі input поля
+    Logger.log('Setting 0 in ' + allInputFields.length + ' fields...');
+    allInputFields.forEach(a1 => {
+      sheet.getRange(a1).setValue(0);
+    });
+    
+    SpreadsheetApp.flush();
+    Logger.log('Zeros set successfully');
+    return { success: true };
+  } catch (e) {
+    Logger.log('Error setting zeros: ' + e.message);
+    return { success: false, error: e.message };
+  }
+}
+
+function getRTPGames() {
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const rtpSheet = ss.getSheetByName(KB.RTP_SHEET);
+    if (!rtpSheet) {
+      Logger.log('RTP GAMES sheet not found');
+      return [];
+    }
+    
+    const data = rtpSheet.getDataRange().getValues();
+    if (data.length <= 1) return [];
+    
+    const games = [];
+    const headers = data[0].map(h => String(h).toUpperCase().trim());
+    
+    const providerIdx = headers.indexOf('PROVIDER');
+    const slotIdx = headers.indexOf('SLOT');
+    const rtpIdx = headers.indexOf('RTP');
+    const volatilityIdx = headers.indexOf('VOLATILITY');
+    const categoryIdx = headers.indexOf('CATEGORY'); // ✅ Додаємо Category
+    
+    if (providerIdx === -1 || slotIdx === -1 || rtpIdx === -1) {
+      Logger.log('RTP columns not found');
+      return [];
+    }
+    
+    const betLvlIndices = [];
+    for (let i = 0; i < headers.length; i++) {
+      if (headers[i].startsWith('BET LVL')) {
+        betLvlIndices.push(i);
+      }
+    }
+    
+    for (let i = 1; i < data.length; i++) {
+      const provider = data[i][providerIdx];
+      const slot = data[i][slotIdx];
+      const rtpRaw = data[i][rtpIdx];
+      
+      if (!provider || !slot || rtpRaw === null || rtpRaw === undefined || rtpRaw === '') continue;
+      
+      const rtpValue = parseRTP(rtpRaw);
+      if (rtpValue === null) continue;
+      
+      const rtpPct = rtpValue < 2 ? rtpValue * 100 : rtpValue;
+      
+      const volatility = volatilityIdx !== -1 ? String(data[i][volatilityIdx] || '').trim() : '';
+      const category = categoryIdx !== -1 ? String(data[i][categoryIdx] || '').trim() : ''; // ✅ Додаємо category
+      
+      const betLevels = [];
+      betLvlIndices.forEach(idx => {
+        const betValue = data[i][idx];
+        if (betValue !== null && betValue !== undefined && betValue !== '') {
+          betLevels.push({
+            level: headers[idx].replace('BET LVL', '').trim(),
+            value: Number(betValue)
+          });
+        }
+      });
+      
+      games.push({
+        provider: String(provider).trim(),
+        slot: String(slot).trim(),
+        rtpPct: rtpPct.toFixed(2),
+        volatility: volatility,
+        category: category, // ✅ Додаємо category
+        betLevels: betLevels
+      });
+    }
+    
+    Logger.log('Loaded ' + games.length + ' RTP games');
+    return games;
+  } catch (e) {
+    Logger.log('Error loading RTP games: ' + e.message);
+    return [];
+  }
+}
+
+// ✅ ВИПРАВЛЕНО: очищаємо тільки ті input поля які є в calc
+function compute(sheetName, inputMap) {
+  const startTime = new Date().getTime();
+  
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const sheet = ss.getSheetByName(sheetName);
+    if (!sheet) throw new Error('Sheet not found');
+    
+    Logger.log('Setup: ' + (new Date().getTime() - startTime) + 'ms');
+    
+    // ✅ Просто записуємо inputs
+    Logger.log('Writing ' + Object.keys(inputMap).length + ' values...');
+    for (const a1 in inputMap) {
+      sheet.getRange(a1).setValue(inputMap[a1]);
+    }
+    SpreadsheetApp.flush();
+    
+    Logger.log('Write+Flush: ' + (new Date().getTime() - startTime) + 'ms');
+    
+    // Читання outputs
+    const lastCol = sheet.getLastColumn();
+    const labels = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    const values = sheet.getRange(2, 1, 1, lastCol).getDisplayValues()[0];
+    
+    // ✅ Зчитуємо backgrounds для рядка 2 (дані) та notes для рядка 1 (headers)
+    const backgrounds = sheet.getRange(2, 1, 1, lastCol).getBackgrounds()[0];
+    const notes = sheet.getRange(1, 1, 1, lastCol).getNotes()[0];
+    
+    Logger.log('Read: ' + (new Date().getTime() - startTime) + 'ms');
+    
+    const result = [];
+    for (let i = 0; i < labels.length; i++) {
+      const lbl = String(labels[i] || '').trim();
+      if (lbl) {
+        result.push({ 
+          label: lbl, 
+          a1: colToA1(i + 1) + '2', 
+          value: values[i] || '',
+          cellBgColor: backgrounds[i] && backgrounds[i] !== '#ffffff' ? backgrounds[i] : null,
+          note: notes[i] || ''
+        });
+      }
+    }
+    
+    const response = { sheet: sheetName, result };
+    
+    Logger.log('Total: ' + (new Date().getTime() - startTime) + 'ms');
+    
+    return response;
+  } catch (e) {
+    Logger.log('Error at: ' + (new Date().getTime() - startTime) + 'ms');
+    throw new Error('Compute error: ' + e.message);
+  }
+}
