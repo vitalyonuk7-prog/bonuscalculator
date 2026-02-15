@@ -1,0 +1,518 @@
+const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+const el = (tag, className) => {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  return element;
+};
+
+const state = {
+  config: null,
+  category: null,
+  activeSheet: null,
+  inputs: {},
+  thresholds: {}
+};
+
+// Toast notification
+function toast(message, type = 'success') {
+  const toastEl = $('#toast');
+  toastEl.textContent = message;
+  toastEl.className = 'toast show ' + type;
+  setTimeout(() => toastEl.classList.remove('show'), type === 'error' ? 3000 : 2000);
+}
+
+// Initialize app
+document.addEventListener('DOMContentLoaded', () => {
+  $('#btnCalc').addEventListener('click', calculate);
+  $('#btnClear').addEventListener('click', clearAll);
+  $('#btnCopy').addEventListener('click', copyToClipboard);
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      calculate();
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      clearAll();
+    }
+  });
+
+  // Load configuration
+  google.script.run
+    .withSuccessHandler(onConfigLoaded)
+    .withFailureHandler(err => {
+      toast('Error loading config: ' + err.message, 'error');
+      $('#splash').classList.add('hide');
+    })
+    .getConfig();
+});
+
+// Handle config loaded
+function onConfigLoaded(data) {
+  state.config = data;
+
+  // Build thresholds map
+  [...data.casino, ...data.sport].forEach(calc => {
+    const thresholdMap = {};
+    calc.fields.forEach(field => {
+      if (field.threshold !== null) {
+        thresholdMap[field.label.toUpperCase()] = field.threshold;
+      }
+    });
+    state.thresholds[calc.sheet] = thresholdMap;
+  });
+
+  // Build UI
+  buildCategoryTabs(data);
+  
+  // Update stats
+  $('#rtpCount').textContent = data.rtpGames.length;
+  $('#calcCount').textContent = data.casino.length + data.sport.length;
+
+  // Select first category
+  if (data.casino.length) {
+    selectCategory('casino');
+  } else if (data.sport.length) {
+    selectCategory('sport');
+  }
+
+  // Show app
+  $('#app').style.opacity = '1';
+  setTimeout(() => $('#splash').classList.add('hide'), 500);
+}
+
+// Build category tabs (Casino / Sport)
+function buildCategoryTabs(data) {
+  const container = $('#categoryTabs');
+  container.innerHTML = '';
+
+  if (data.casino.length) {
+    const tab = el('div', 'category-tab');
+    tab.innerHTML = '<span>🎰 Casino</span>';
+    tab.dataset.category = 'casino';
+    tab.onclick = () => selectCategory('casino');
+    container.appendChild(tab);
+  }
+
+  if (data.sport.length) {
+    const tab = el('div', 'category-tab');
+    tab.innerHTML = '<span>⚽ Sport</span>';
+    tab.dataset.category = 'sport';
+    tab.onclick = () => selectCategory('sport');
+    container.appendChild(tab);
+  }
+}
+
+// Select category
+function selectCategory(category) {
+  state.category = category;
+  
+  // Update active tab
+  $$('.category-tab').forEach(tab => {
+    tab.classList.toggle('active', tab.dataset.category === category);
+  });
+
+  const calculators = state.config[category] || [];
+  buildCalculatorTabs(calculators);
+
+  // Select first calculator
+  if (calculators.length) {
+    const firstSheet = calculators[0].sheet;
+    if (!state.activeSheet || !calculators.find(c => c.sheet === state.activeSheet)) {
+      selectCalculator(firstSheet);
+    }
+  }
+}
+
+// Build calculator tabs
+function buildCalculatorTabs(calculators) {
+  const container = $('#calculatorTabs');
+  container.innerHTML = '';
+
+  calculators.forEach(calc => {
+    const tab = el('div', 'calculator-tab');
+    tab.textContent = calc.displayName;
+    tab.dataset.sheet = calc.sheet;
+    tab.onclick = () => selectCalculator(calc.sheet);
+    container.appendChild(tab);
+  });
+}
+
+// Select calculator
+function selectCalculator(sheetName) {
+  state.activeSheet = sheetName;
+  
+  if (!state.inputs[sheetName]) {
+    state.inputs[sheetName] = {};
+  }
+
+  // Update active tab
+  $$('.calculator-tab').forEach(tab => {
+    tab.classList.toggle('active', tab.dataset.sheet === sheetName);
+  });
+
+  // Find calculator config
+  const allCalcs = [...state.config.casino, ...state.config.sport];
+  const calc = allCalcs.find(c => c.sheet === sheetName);
+  
+  if (calc) {
+    renderFields(calc);
+  }
+
+  // Hide summary
+  $('#bonusSummary').style.display = 'none';
+}
+
+// Label detection helpers
+function isMoneyLabel(label) {
+  return /(DEP|BONUS|PROFIT|AMOUNT|SUM|EUR|€|MAX|MIN|BET|STAKE|PRICE)/i.test(label);
+}
+
+function isWagerLabel(label) {
+  return /WAGER|WGR|ROLLOVER|MULTIPLIER/i.test(label);
+}
+
+function isFSLabel(label) {
+  return /\bFS\b|FREE\s*SPIN/i.test(label);
+}
+
+function isRTPLabel(label) {
+  return /\bRTP\b/i.test(label);
+}
+
+function isPercentLabel(label) {
+  return /PERCENT|%/i.test(label);
+}
+
+// Render fields
+function renderFields(calc) {
+  const inputContainer = $('#inputFields');
+  const outputContainer = $('#outputFields');
+  
+  inputContainer.innerHTML = '';
+  outputContainer.innerHTML = '';
+
+  const inputs = state.inputs[state.activeSheet] || {};
+
+  calc.fields.forEach(field => {
+    const container = field.hasFormula ? outputContainer : inputContainer;
+    const fieldEl = el('div', 'field');
+
+    // Label with icon
+    const label = el('div', 'field-label');
+    let icon = '📝';
+    if (isMoneyLabel(field.label)) icon = '💰';
+    else if (isWagerLabel(field.label)) icon = '🔄';
+    else if (isFSLabel(field.label)) icon = '🎰';
+    else if (isRTPLabel(field.label)) icon = '📊';
+    else if (isPercentLabel(field.label)) icon = '📈';
+    
+    label.innerHTML = `<span class="field-label-icon">${icon}</span>${field.label}`;
+    fieldEl.appendChild(label);
+
+    if (field.hasFormula) {
+      // Output field
+      const wrap = createInputWrap(field.label);
+      const input = el('input', 'inp readonly');
+      input.readOnly = true;
+      input.id = 'out__' + cssId(field.a1);
+      wrap.appendChild(input);
+      fieldEl.appendChild(wrap);
+
+      if (/PROFIT/i.test(field.label)) {
+        fieldEl.classList.add('profit-field');
+      }
+    } else {
+      // Input field - check for RTP
+      if (calc.isFS && isRTPLabel(field.label)) {
+        fieldEl.appendChild(createRTPDropdown(field, inputs));
+      }
+
+      const wrap = createInputWrap(field.label);
+      const input = el('input', 'inp');
+      input.type = 'number';
+      input.step = 'any';
+      input.value = inputs[field.a1] ?? '';
+      input.id = 'inp__' + cssId(field.a1);
+      input.placeholder = 'Enter value...';
+      
+      input.oninput = () => {
+        const value = Number(input.value);
+        if (isNaN(value) || input.value === '') {
+          delete inputs[field.a1];
+        } else {
+          inputs[field.a1] = value;
+        }
+      };
+
+      wrap.appendChild(input);
+      fieldEl.appendChild(wrap);
+    }
+
+    container.appendChild(fieldEl);
+  });
+}
+
+// Create input wrapper with prefix/suffix
+function createInputWrap(label) {
+  const wrap = el('div', 'input-wrap');
+
+  if (isMoneyLabel(label)) {
+    wrap.classList.add('has-prefix');
+    const prefix = el('span', 'input-prefix');
+    prefix.textContent = '€';
+    wrap.appendChild(prefix);
+  } else if (isWagerLabel(label)) {
+    wrap.classList.add('has-prefix');
+    const prefix = el('span', 'input-prefix');
+    prefix.textContent = 'x';
+    wrap.appendChild(prefix);
+  } else if (isFSLabel(label)) {
+    wrap.classList.add('has-suffix');
+    const suffix = el('span', 'input-suffix');
+    suffix.textContent = 'FS';
+    wrap.appendChild(suffix);
+  } else if (isRTPLabel(label) || isPercentLabel(label)) {
+    wrap.classList.add('has-suffix');
+    const suffix = el('span', 'input-suffix');
+    suffix.textContent = '%';
+    wrap.appendChild(suffix);
+  }
+
+  return wrap;
+}
+
+// Create RTP dropdown
+function createRTPDropdown(field, inputs) {
+  const container = el('div', 'rtp-search');
+  
+  const searchIcon = el('span', 'rtp-search-icon');
+  searchIcon.textContent = '🔍';
+  container.appendChild(searchIcon);
+
+  const input = el('input', 'rtp-input');
+  input.type = 'search';
+  input.placeholder = 'Search RTP game...';
+  input.autocomplete = 'off';
+  container.appendChild(input);
+
+  const list = el('div', 'rtp-list');
+  list.style.display = 'none';
+  container.appendChild(list);
+
+  const chosen = el('div', 'rtp-chosen');
+  chosen.style.display = 'none';
+  container.appendChild(chosen);
+
+  // Focus handler
+  input.addEventListener('focus', () => {
+    updateRTPList(list, '');
+    list.style.display = 'block';
+  });
+
+  // Input handler
+  input.addEventListener('input', () => {
+    updateRTPList(list, input.value);
+    list.style.display = 'block';
+  });
+
+  // Click outside handler
+  document.addEventListener('click', e => {
+    if (!container.contains(e.target)) {
+      list.style.display = 'none';
+    }
+  });
+
+  function updateRTPList(list, query) {
+    list.innerHTML = '';
+    const lowQuery = query.toLowerCase();
+    
+    const games = (state.config.rtpGames || [])
+      .filter(game => {
+        if (!lowQuery) return true;
+        return (game.provider && game.provider.toLowerCase().includes(lowQuery)) ||
+               (game.slot && game.slot.toLowerCase().includes(lowQuery));
+      })
+      .slice(0, 100);
+
+    games.forEach(game => {
+      const item = el('div', 'rtp-item');
+      item.textContent = `${game.provider} — ${game.slot} (${game.rtpPct}%)`;
+      
+      item.onmousedown = e => {
+        e.preventDefault();
+        inputs[field.a1] = Number(game.rtpPct);
+        chosen.textContent = `${game.provider} — ${game.slot}`;
+        chosen.style.display = 'inline-flex';
+        list.style.display = 'none';
+        input.value = '';
+
+        const manualInput = $('#inp__' + cssId(field.a1));
+        if (manualInput) manualInput.value = game.rtpPct;
+      };
+
+      list.appendChild(item);
+    });
+  }
+
+  return container;
+}
+
+// Calculate
+function calculate() {
+  const btn = $('#btnCalc');
+  btn.classList.add('loading');
+  $('#loading').classList.add('show');
+
+  google.script.run
+    .withSuccessHandler(result => {
+      const thresholds = state.thresholds[state.activeSheet] || {};
+
+      (result.result || []).forEach(field => {
+        const output = $('#out__' + cssId(field.a1));
+        if (!output) return;
+        
+        output.value = field.value ?? '';
+
+        // Apply profit styling
+        const fieldEl = output.closest('.field');
+        if (fieldEl && fieldEl.classList.contains('profit-field')) {
+          const numStr = String(field.value).replace(/[^\d\-\.\,]/g, '').replace(',', '.');
+          const num = parseFloat(numStr);
+          const threshold = Number(thresholds[field.label.toUpperCase()] || 0);
+
+          fieldEl.classList.remove('profit-good', 'profit-warn', 'profit-bad');
+          
+          if (isNaN(num)) {
+            fieldEl.classList.add('profit-warn');
+          } else if (num < 0) {
+            fieldEl.classList.add('profit-bad');
+          } else if (num < threshold) {
+            fieldEl.classList.add('profit-warn');
+          } else {
+            fieldEl.classList.add('profit-good');
+          }
+        }
+      });
+
+      buildBonusSummary(result.result || []);
+      
+      btn.classList.remove('loading');
+      $('#loading').classList.remove('show');
+      toast('✅ Calculation complete!', 'success');
+    })
+    .withFailureHandler(err => {
+      btn.classList.remove('loading');
+      $('#loading').classList.remove('show');
+      toast('Error: ' + err.message, 'error');
+    })
+    .compute(state.activeSheet, state.inputs[state.activeSheet] || {});
+}
+
+// Clear all inputs
+function clearAll() {
+  state.inputs[state.activeSheet] = {};
+  
+  $$('#inputFields .inp').forEach(input => {
+    input.value = '';
+  });
+  
+  $$('#outputFields .inp').forEach(input => {
+    input.value = '';
+  });
+
+  $$('.field').forEach(field => {
+    field.classList.remove('profit-good', 'profit-warn', 'profit-bad');
+  });
+
+  $('#bonusSummary').style.display = 'none';
+  toast('🗑️ All fields cleared!', 'success');
+}
+
+// Build bonus summary
+function buildBonusSummary(results) {
+  const container = $('#summaryGrid');
+  container.innerHTML = '';
+
+  const copyLines = [];
+
+  results.forEach(field => {
+    const item = el('div', 'summary-item');
+    
+    const label = el('div', 'summary-label');
+    label.textContent = field.label;
+    item.appendChild(label);
+
+    const value = el('div', 'summary-value');
+    value.textContent = formatValue(field.label, field.value ?? '');
+    item.appendChild(value);
+
+    container.appendChild(item);
+    copyLines.push(`${field.label}: ${value.textContent}`);
+  });
+
+  $('#bonusSummary').style.display = results.length ? 'block' : 'none';
+  $('#bonusSummary').dataset.copy = copyLines.join('\n');
+}
+
+// Format value based on label
+function formatValue(label, value) {
+  const val = String(value || '').trim();
+  
+  if (isWagerLabel(label)) {
+    return /^x/i.test(val) ? val : (val ? 'x' + val : '');
+  }
+  
+  if (isFSLabel(label)) {
+    return /FS$/i.test(val) ? val : (val ? val + ' FS' : '');
+  }
+  
+  if (isMoneyLabel(label)) {
+    return /^€/.test(val) ? val : (val ? '€' + val : '');
+  }
+  
+  if (isRTPLabel(label) || isPercentLabel(label)) {
+    return /%$/.test(val) ? val : (val ? val + '%' : '');
+  }
+  
+  return val;
+}
+
+// Copy to clipboard
+function copyToClipboard() {
+  const text = $('#bonusSummary').dataset.copy || '';
+  
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => toast('📋 Copied to clipboard!', 'success'))
+      .catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+
+function fallbackCopy(text) {
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  
+  try {
+    document.execCommand('copy');
+    toast('📋 Copied to clipboard!', 'success');
+  } catch (err) {
+    toast('Failed to copy', 'error');
+  }
+  
+  document.body.removeChild(textarea);
+}
+
+// CSS ID helper
+function cssId(str) {
+  return String(str || '').replace(/[^a-z0-9]+/gi, '_');
+}
